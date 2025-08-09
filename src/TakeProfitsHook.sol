@@ -36,7 +36,23 @@ contract TakeProfitsHook is BaseHook, ERC1155 {
     //Errors
     error InvalidOrder();
     error NothingToClaim();
-    error NotEoughToClaim();
+    error NotEnoughToClaim();
+
+
+    mapping(PoolId poolId => int24 lastTick) public lastTicks;
+
+    mapping(PoolId poolId => 
+        mapping(int24 tickToSellAt =>
+            mapping(bool zeroForOne => uint256 inputAmount)))
+                public pendingOrders;
+
+    mapping(uint256 orderId => uint256 claimsSupply)
+        public claimTokensSupply;
+
+    mapping(uint256 orderId => uint256 outputClaimable)
+    public claimableOutputTokens;
+
+
 
     // Constructor
     constructor(
@@ -76,18 +92,46 @@ contract TakeProfitsHook is BaseHook, ERC1155 {
         uint160,
         int24 tick
     ) internal override returns (bytes4) {
-        // TODO
+        lastTicks[key.toId()] = tick;
         return this.afterInitialize.selector;
     }
 
     function _afterSwap(
-        address sender,
+        address sender, // Address that initiated the swap
         PoolKey calldata key,
         SwapParams calldata params,
         BalanceDelta,
         bytes calldata
     ) internal override returns (bytes4, int128) {
-        //TODO
+        //if `sender`is the hook, we don't want to go down the `afterSwap` logic again
+        if (sender== address(this))
+            return (this.afterSwap.selector, 0);
+             
+        // Should we try to find and execute orders? For now, yes
+        bool tryMore = true;
+        int24 currentTick;
+
+        while (tryMore) {
+            // We have to try executing pending orders for this pool
+
+            // `tryMore` is true if we succesfully found and executed an order
+            // which shifted the tick value
+            // And tehrefore we need to look again if there are any other
+            // pending orders within the new tick range.
+
+            // `tickAfterExecutingOrder`is the tick value of the pool after
+            // executing an order. If no order was executed,
+            // `tickAfterExecutingOrder` will be equal to the current tick
+            // Therefore `tryMore` will be false.
+            (tryMore, currentTick) = tryExecutingOrders(
+                key,
+                !params.zeroForOne
+            );
+        }
+
+        // New last known tick needs to be determined for this pool
+        // It is the tick value after our orders are exected
+        lastTicks[key.toId()] = currentTick;
         return (this.afterSwap.selector, 0);
     }
 
@@ -102,20 +146,13 @@ contract TakeProfitsHook is BaseHook, ERC1155 {
 
         // since tick < 0, we round down `intervals` down to -2
         // if tick > 0, `intervals`is fine as it is
-        if (tick < 0 && tick % tickSpacing != 0) intervals--; // round towards negative infinity
+        if (tick < 0 && tick % tickSpacing != 0) intervals--; // round towards negative infinity by excluding invalid ticks
 
         // actual usable tick, then, is intervals * tickSpacing
         // i.e. -2 * 60 =  -120
         return intervals * tickSpacing;
     }
 
-    mapping(PoolId poolId => 
-        mapping(int24 tickToSellAt =>
-            mapping(bool zerForOne => uint256 inputAmount)))
-                public pendingOrders;
-
-    mapping(uint256 orderId => uint256 claimsSupply)
-        public claimTokensSupply;
     
     function getOrderId(
         PoolKey calldata key,
@@ -164,7 +201,7 @@ contract TakeProfitsHook is BaseHook, ERC1155 {
 
         // Check how many claim tokens they have for this position
         uint256 positionTokens = balanceOf(msg.sender, orderId);
-        if (positionTokens < amountToCancel) revert NotEoughToClaim();
+        if (positionTokens < amountToCancel) revert NotEnoughToClaim();
 
         // Remove their `amountToCancel1 worth of posiotn from pending orders
         pendingOrders[key.toId()][tick][zeroForOne] -= amountToCancel;
@@ -176,9 +213,6 @@ contract TakeProfitsHook is BaseHook, ERC1155 {
         Currency token = zeroForOne ? key.currency0 : key.currency1;
         token.transfer(msg.sender, amountToCancel);
     }
-
-    mapping(uint256 orderId => uint256 outputClaimable)
-        public claimableOutputTokens;
     
     function redeem(
         PoolKey calldata key,
@@ -196,7 +230,7 @@ contract TakeProfitsHook is BaseHook, ERC1155 {
 
         // they must have claim tokens >= inputAmountToClaimFor
         uint256 claimTokens = balanceOf(msg.sender, orderId);
-        if (claimTokens < inputAmountToClaimFor) revert NotEoughToClaim();
+        if (claimTokens < inputAmountToClaimFor) revert NotEnoughToClaim();
 
         uint256 totalClaimableForPosition = claimableOutputTokens[orderId];
         uint256 totalInputAmountForPosition = claimTokensSupply[orderId];
@@ -242,8 +276,8 @@ contract TakeProfitsHook is BaseHook, ERC1155 {
                 _take(key.currency1, uint128(delta.amount1()));
             }
         } else {
-            if (delta.amount1() > 0 ) {
-                _take(key.currency1, uint128(delta.amount1()));
+            if (delta.amount1() < 0 ) {
+                _settle(key.currency1, uint128(-delta.amount1()));
             }
 
             if (delta.amount0() > 0) {
@@ -277,7 +311,7 @@ contract TakeProfitsHook is BaseHook, ERC1155 {
             key,
             SwapParams({
                 zeroForOne: zeroForOne,
-                // We provide a negative value here to signiy an 'exact input for output' swap
+                // We provide a negative value here to signify an 'exact input for output' swap
                 amountSpecified: -int256(inputAmount),
                 // No slippage limits (maximum slippage possible)
                 sqrtPriceLimitX96: zeroForOne
@@ -295,5 +329,72 @@ contract TakeProfitsHook is BaseHook, ERC1155 {
 
         // `outputAmount` worth of tokens now can be claimed/redeemed by position holders
         claimableOutputTokens[orderId] += outputAmount;
+    }
+
+    function tryExecutingOrders(
+        PoolKey calldata key,
+        bool executeZeroForOne
+    ) internal returns (bool tryMore, int24 newTick) {
+        (, int24 currentTick, , ) = poolManager.getSlot0(key.toId());
+        int24 lastTick = lastTicks[key.toId()];
+
+        // Given 'currentTick` and `lastTick` , 2 cases are possble
+        // The third case is discarded since we do not get to this function
+        // if the tick space remained the same
+
+        // Case 1 - Tick has increased, meaning currentTick > lastTick
+        // Case 2 - Tick has decreased, meaning currentTick < lastTick
+
+        // If tick increases, Token 0 price has increased
+        // Therefore we should check if we have orders looking to sell Token 0
+        // Those are orders where zeroForOne = true
+
+        if (currentTick > lastTick) {
+            // We have to loop over all ticks from `lastTick` to `currentTick`
+            // and execute orders that are looking to sell Token 0
+            for (
+                int24 tick = lastTick;
+                tick < currentTick;
+                tick += key.tickSpacing
+            ) {
+                uint256 inputAmount = pendingOrders[key.toId()][tick][executeZeroForOne];
+                if (inputAmount > 0) {
+                    // An order with these parameters can be placed by one or more users
+                    // We execute the full order as a single swap
+                    // Regardless of how many unique users placed the same order
+                    executeOrder(key, tick, executeZeroForOne,inputAmount);
+
+                    // Return true because we have more orders to execute from
+                    // lastTick to new current tick
+                    // But we need to iterate again from scratch since our sale of ETH
+                    // shifted the tick down
+                    return (true, currentTick);
+                }
+            }
+        }
+
+        // If tick decreases, Token 1 price has increased
+        // Therefore we should check if we have orders looking to sell Token 1
+        // Those are orders where zeroForOne = False
+
+        else {
+            for (
+                int24 tick = lastTick;
+                tick > currentTick;
+                tick -= key.tickSpacing
+            ) {
+                uint256 inputAmount = pendingOrders[key.toId()][tick][executeZeroForOne];
+                if (inputAmount > 0) {
+                    executeOrder(key, tick, executeZeroForOne, inputAmount);
+                    return (true, currentTick);
+                }
+            }
+        }
+
+        // ---------
+
+        // If no orders were found to be executed, we don't need to try
+        // to execute any more orders. We return false and the current tick
+        return (false, currentTick);
     }
 }
